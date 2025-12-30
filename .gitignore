@@ -1,0 +1,11 @@
+/.env
+#larget data
+data/
+*.csv
+*.zip
+*.parquet
+*.sqlite
+*.db
+*.pt
+*.pkl
+*.ckpt

@@ -1,0 +1,15 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: openscope-db
+    environment:
+      POSTGRES_USER: openscope
+      POSTGRES_PASSWORD: openscope_pw
+      POSTGRES_DB: openscope
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
