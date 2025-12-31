@@ -1,3 +1,4 @@
+# SQL파일 두번째를 실행, 최신 데이터 추출 및 점수 산출을 만듦
 import os
 from pathlib import Path
 

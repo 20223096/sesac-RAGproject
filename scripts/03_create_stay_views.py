@@ -1,7 +1,10 @@
+#생활인구 데이터의 컬럼명이 제각각이어도 알아서 찾아서 처리하는 지능형 전처리 스크립트
+# 컬럼 이름이 바뀌어도 알아서 찾아서 처리하기
+# 생활인구 데이터를 알아볼 수 있게 시간별로 처리하고 자료가 많으니까 미리 저장해둠 
 import os
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
-
+# DB에서 실제 테이블의 컬럼 목록을 가져오는 함수
 def get_cols(engine, table: str):
     q = text("""
         SELECT column_name
@@ -11,7 +14,8 @@ def get_cols(engine, table: str):
     """)
     with engine.connect() as conn:
         return [r[0] for r in conn.execute(q, {"t": table}).all()]
-
+#후보군 중에서 실제 컬럼 이름과 매칭되는 것을 찾는 함수
+#완전 일치하면 선택, 부분 일치하면 선택, 파일마다 컬럼명이 다른 걸 유연하게 처리하기 위함
 def pick(cols, candidates):
     lower = {c.lower(): c for c in cols}
     # 1) 완전 일치(대소문자 무시)
@@ -60,6 +64,9 @@ def main():
 
     # ✅ 의존성 위쪽부터 내리고(stay쪽 수정 가능하게)
     # ✅ 그리고 stay_dong_2025 / area_stay_2025 다시 만든다
+
+    ##Materialized View 생성(중요), 더러운 데이터 청소(특수문자 제거, 날짜 형식 통일)
+    #Materialized View: 물리적으로 저장. 생활인구 데이터는 너무 많아서 느림 그래서 미리 계산해서 넣어두겠다는 뜻
     sql = f"""
     -- 의존성 상단부터 DROP (혹시 남아있어도 CASCADE로 정리)
     DROP VIEW IF EXISTS score_area_service CASCADE;

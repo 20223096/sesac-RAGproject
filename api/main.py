@@ -1,7 +1,9 @@
 import os
+
 from typing import Optional
 import math
 from dotenv import load_dotenv
+load_dotenv()
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import create_engine, text
@@ -11,8 +13,8 @@ from fastapi.responses import HTMLResponse
 import requests
 
 WGS84_TO_5181 = Transformer.from_crs("EPSG:4326", "EPSG:5181", always_xy=True)
+KAKAO_REST_KEY = os.getenv("KAKAO_REST_KEY") 
 
-load_dotenv()
 DB_URL = os.getenv("DB_URL")
 if not DB_URL:
     raise RuntimeError("DB URL이 .env에 없습니다.")
@@ -30,127 +32,290 @@ from rag_patch.api.chat_rag import create_chat_router
 app.include_router(create_chat_router(engine))
 
 @app.get("/map_embed", response_class=HTMLResponse)
+#사용자가 웹 브라우저 주소창에 "/map_embed"라고 치면 이 함수가 실행됨
 def map_embed(gu: str, service_cd: str, topk: int = 5):
     # 1) 기존 추천 결과 가져오기 (recommend_map 내부 로직 재사용해도 됨)
     data = recommend_map(gu=gu, service_cd=service_cd, topk=topk)
     items = data.get("items", [])
-
-    # 2) EPSG:5181 -> WGS84 변환 (x5181,y5181 -> lon,lat)
-    tr = Transformer.from_crs("EPSG:5181", "EPSG:4326", always_xy=True)
-    for it in items:
-        try:
-            lon, lat = tr.transform(float(it["x5181"]), float(it["y5181"]))
-            it["lon"] = lon
-            it["lat"] = lat
-        except:
-            it["lon"], it["lat"] = None, None
-
-    kakao_key = (os.getenv("KAKAO_JS_KEY", "") or "").strip()
-    if not kakao_key:
-        return HTMLResponse("<h3>KAKAO_JS_KEY가 없습니다.</h3>", status_code=500)
-
-    js_items = json.dumps(items, ensure_ascii=False)
+    out = []
+    for r in items:
+        x = r.get("x5181")
+        y = r.get("y5181")
+        if x is None or y is None:
+            continue
+        lat, lon = xy5181_to_latlon(x, y) # 좌표를 위도/경도로 바꿔줌
+        rr = dict(r)
+        rr["lat"] = lat
+        rr["lon"] = lon
+        out.append(rr)
+    items_json = json.dumps(out, ensure_ascii=False)
 
     html = f"""
 <!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
-  <meta name="referrer" content="origin" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>OpenScope Map</title>
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+
+  <!-- MarkerCluster -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css"/>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css"/>
+
   <style>
-    body {{ margin:0; font-family:system-ui; background:#0b0b0b; color:#eee; }}
-    .wrap {{ display:flex; gap:16px; padding:12px; height:820px; box-sizing:border-box; }}
-    #map {{ flex:2; border-radius:12px; }}
-    .panel {{ flex:1; border:1px solid #222; border-radius:12px; padding:12px; overflow:auto; }}
+    html, body {{ height: 100%; margin: 0; }}
+    .wrap {{
+      display: grid;
+      grid-template-columns: 1fr 360px;
+      height: 100vh;
+      background: #0b0c10;
+    }}
+    #map {{ height: 100%; width: 100%; }}
+    .panel {{
+      height: 100%;
+      overflow: auto;
+      background: #0f1117;
+      border-left: 1px solid rgba(255,255,255,0.08);
+      padding: 14px;
+      color: #e6e6e6;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI;
+    }}
+    .panel h3 {{ margin: 6px 0 10px; font-size: 16px; }}
+    .muted {{ color: rgba(255,255,255,0.65); font-size: 12px; }}
+
+    /* 추천 상권(빨간 원) 라벨: 줄바꿈/세로 깨짐 방지 */
+    .area-tip {{
+      white-space: nowrap !important;
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: rgba(255, 74, 74, 0.14);
+      color: #ffb3b3;
+      border: 1px solid rgba(255, 74, 74, 0.35);
+      box-shadow: 0 6px 18px rgba(0,0,0,0.25);
+    }}
+
+    /* POI는 마우스오버 텍스트 최소화(세로 텍스트 원인 제거) */
+    .poi-dot {{
+      width: 10px; height: 10px;
+      border-radius: 999px;
+      background: #4aa3ff;
+      border: 2px solid rgba(255,255,255,0.85);
+      box-shadow: 0 4px 10px rgba(0,0,0,0.25);
+    }}
+
+    /* 팝업 카드 */
+    .popup-card {{
+      min-width: 220px;
+      max-width: 280px;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI;
+    }}
+    .popup-title {{ font-weight: 700; margin: 0 0 6px; font-size: 14px; }}
+    .popup-row {{ margin: 2px 0; font-size: 12px; color: #2a2a2a; }}
+    .popup-row b {{ color: #111; }}
+    .popup-link a {{ color: #1a73e8; text-decoration: none; }}
+
+    /* 패널 카드 */
+    .card {{
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 14px;
+      padding: 10px 10px;
+      margin: 10px 0;
+    }}
+    .card .name {{ font-weight: 700; font-size: 13px; margin-bottom: 4px; }}
+    .card .sub {{ font-size: 12px; color: rgba(255,255,255,0.7); line-height: 1.35; }}
+    .badge {{
+      display: inline-block;
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(255,255,255,0.12);
+      color: rgba(255,255,255,0.8);
+      margin-top: 6px;
+    }}
   </style>
 </head>
 <body>
   <div class="wrap">
     <div id="map"></div>
     <div class="panel">
-      <h3 style="margin:0 0 8px;">선택한 구역 상세</h3>
-      <div id="detail">빨간 구역(원/폴리곤)을 클릭하면 상세가 표시됩니다.</div>
-      <hr style="border-color:#333; margin:12px 0;" />
-      <h3 style="margin:0 0 8px;">주변 상호명(POI)</h3>
-      <div id="nearby">클릭한 구역 기준 반경 내 상호명을 불러옵니다.</div>
+      <h3>선택한 추천지</h3>
+      <div id="sel" class="muted">지도에서 빨간 원을 클릭하면 상세/주변 상호가 표시됩니다.</div>
+      <div style="height:12px"></div>
+      <h3>주변 상호</h3>
+      <div id="poi" class="muted">아직 선택된 추천지가 없습니다.</div>
     </div>
   </div>
 
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
+
   <script>
-    function __sdkFail() {{
-      document.getElementById("map").innerHTML =
-        "<div style='padding:16px;background:#222;border-radius:12px;'>SDK load FAIL</div>";
+    const items = {items_json};
+
+    // ✅ 예쁜 타일(둘 중 하나 선택)
+    const tilesVoyager = "https://{{s}}.basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}{{r}}.png";
+    const tilesPositron = "https://{{s}}.basemaps.cartocdn.com/light_all/{{z}}/{{x}}/{{y}}{{r}}.png";
+
+    const map = L.map('map', {{
+      zoomControl: true,
+      preferCanvas: true
+    }});
+
+    // 타일 적용
+    L.tileLayer(tilesVoyager, {{
+      maxZoom: 20,
+      attribution: "&copy; OpenStreetMap &copy; CARTO"
+    }}).addTo(map);
+
+    // 초기 중심
+    if (items.length) {{
+      map.setView([items[0].lat, items[0].lon], 14);
+    }} else {{
+      map.setView([37.5665, 126.9780], 13);
     }}
-  </script>
 
-  <script src="https://dapi.kakao.com/v2/maps/sdk.js?appkey={kakao_key}&autoload=false&libraries=services,clusterer,drawing"
-          onerror="__sdkFail()"></script>
+    // POI 클러스터 레이어(파란 점)
+    const poiCluster = L.markerClusterGroup({{
+      showCoverageOnHover: false,
+      spiderfyOnMaxZoom: true,
+      chunkedLoading: true,
+      chunkInterval: 120
+    }});
+    map.addLayer(poiCluster);
 
-  <script>
-    const items = {js_items};
+    function poiIcon() {{
+      return L.divIcon({{
+        className: "",
+        html: '<div class="poi-dot"></div>',
+        iconSize: [14, 14],
+        iconAnchor: [7, 7]
+      }});
+    }}
 
-    function setDetail(item) {{
-      document.getElementById("detail").innerHTML = `
-        <div><b>${{item.area_nm || item.dong_nm || "구역"}}</b></div>
-        <div>total_score: <b>${{item.total_score ?? "-"}}</b></div>
-        <div style="margin-top:8px;color:#aaa;">(클릭 시 주변 상호명도 로드)</div>
+    function popupHTML(p) {{
+      const addr = p.address || "-";
+      const cat  = p.category || "-";
+      const dist = (p.dist_m ?? "-");
+      const url  = p.place_url || "";
+      return `
+        <div class="popup-card">
+          <div class="popup-title">${{p.name || "-"}}</div>
+          <div class="popup-row"><b>분류</b>: ${{cat}}</div>
+          <div class="popup-row"><b>거리</b>: ${{dist}}m</div>
+          <div class="popup-row"><b>주소</b>: ${{addr}}</div>
+          ${{url ? `<div class="popup-row popup-link"><a href="${{url}}" target="_blank">카카오 장소 열기</a></div>` : ""}}
+        </div>
       `;
     }}
 
-    async function loadNearby(item) {{
-      // TODO: 네 백엔드 /nearby 구현 후 연결
-      document.getElementById("nearby").innerHTML = "(/nearby 구현 필요)";
+    function setPanelSelected(a) {{
+      const el = document.getElementById("sel");
+      el.innerHTML = `
+        <div class="card">
+          <div class="name">${{a.area_nm || "(구역명 없음)"}}</div>
+          <div class="sub">${{a.gu_nm || ""}} ${{a.dong_nm || ""}}</div>
+          <div class="sub">업종: ${{a.service_nm || ""}}</div>
+          <div class="badge">total_score: ${{a.total_score ?? "-"}}</div>
+        </div>
+      `;
     }}
 
-    function initMap() {{
-      const valid = items.filter(x => x.lat && x.lon);
-      const center = valid.length ? new kakao.maps.LatLng(valid[0].lat, valid[0].lon)
-                                  : new kakao.maps.LatLng(37.5665, 126.9780);
+    function setPanelPOI(list) {{
+      const el = document.getElementById("poi");
+      if (!list || !list.length) {{
+        el.innerHTML = `<div class="muted">주변 상호가 없습니다.</div>`;
+        return;
+      }}
+      el.innerHTML = list.map(p => `
+        <div class="card">
+          <div class="name">${{p.name || "-"}}</div>
+          <div class="sub">${{p.category || "-"}}</div>
+          <div class="sub">${{p.address || "-"}}</div>
+          <div class="badge">${{p.dist_m ?? "-"}}m</div>
+        </div>
+      `).join("");
+    }}
 
-      const map = new kakao.maps.Map(document.getElementById("map"), {{
-        center, level: 6
+    async function fetchPOI(lat, lon) {{
+      const el = document.getElementById("poi");
+      el.innerHTML = `<div class="muted">불러오는 중...</div>`;
+      const qs = new URLSearchParams({{lat, lon, radius_m: 700, limit: 35}});
+      const url = `/poi/kakao_nearby?${{qs.toString()}}`;
+      const res = await fetch(url);
+      if (!res.ok) {{
+        el.innerHTML = `<div class="muted">POI 호출 실패: ${{res.status}}</div>`;
+        return [];
+      }}
+      const data = await res.json();
+      return data.items || [];
+    }}
+
+    // 추천 상권(빨간 원) 찍기
+    let activeCircle = null;
+
+    items.forEach(a => {{
+      const circle = L.circleMarker([a.lat, a.lon], {{
+        radius: 12,
+        color: "#ff4a4a",
+        weight: 2,
+        fillColor: "#ff4a4a",
+        fillOpacity: 0.20
       }});
-      map.addControl(new kakao.maps.ZoomControl(), kakao.maps.ControlPosition.RIGHT);
 
-      const bounds = new kakao.maps.LatLngBounds();
-
-      valid.forEach(item => {{
-        const pos = new kakao.maps.LatLng(item.lat, item.lon);
-        bounds.extend(pos);
-
-        const circle = new kakao.maps.Circle({{
-          center: pos, radius: 250,
-          strokeWeight: 2, strokeColor: '#ff3b30', strokeOpacity: 0.9,
-          fillColor: '#ff3b30', fillOpacity: 0.25
-        }});
-        circle.setMap(map);
-
-        kakao.maps.event.addListener(circle, 'click', () => {{
-          setDetail(item);
-          loadNearby(item);
-          map.panTo(pos);
-          map.setLevel(3);
-        }});
+      // ✅ 세로 글자 방지: tooltip을 no-wrap class로
+      circle.bindTooltip(a.area_nm || "추천지", {{
+        permanent: false,
+        direction: "top",
+        className: "area-tip",
+        opacity: 0.95
       }});
 
-      if (valid.length) map.setBounds(bounds);
-    }}
+      circle.on("click", async () => {{
+        // 강조 표시
+        if (activeCircle) activeCircle.setStyle({{fillOpacity: 0.20, radius: 12}});
+        circle.setStyle({{fillOpacity: 0.35, radius: 16}});
+        activeCircle = circle;
 
-    if (window.kakao && window.kakao.maps && window.kakao.maps.load) {{
-      window.kakao.maps.load(initMap);
-    }} else {{
-      __sdkFail();
-    }}
+        // 부드러운 확대
+        map.flyTo([a.lat, a.lon], 16, {{duration: 0.6}});
+
+        // 패널 갱신
+        setPanelSelected(a);
+
+        // POI 요청
+        const pois = await fetchPOI(a.lat, a.lon);
+
+        // 지도에 POI 마커 갱신(클러스터)
+        poiCluster.clearLayers();
+        pois.forEach(p => {{
+          const m = L.marker([p.lat, p.lon], {{ icon: poiIcon() }});
+          m.bindPopup(popupHTML(p), {{ maxWidth: 320 }});
+          poiCluster.addLayer(m);
+        }});
+
+        // 패널 POI 카드
+        setPanelPOI(pois);
+      }});
+
+      circle.addTo(map);
+    }});
   </script>
 </body>
 </html>
 """
     return HTMLResponse(html)
 
+    
+
 @app.get("/health")
 def health():
     return {"ok" : True}
-
+#중복을 제거한 업종 코드와 이름을 가져오기
 @app.get("/services")
 def services(limit: int= 3000):
     """
@@ -168,7 +333,7 @@ def services(limit: int= 3000):
     return {"count" : len(rows), "items" : rows}
 from fastapi import Query
 from sqlalchemy import text
-
+# 사용자가 커피, 미용처럼 검색했을 때 해당 업종을 찾아줌, 부분일치 검색
 @app.get("/services/search")
 def services_search(
     q: str = Query(..., description="업종명 검색어 (예: 커피, 음료, 미용)"),
@@ -195,6 +360,10 @@ def services_search(
 
 tr_5181_to_wgs84 = Transformer.from_crs("EPSG:5181", "EPSG:4326", always_xy=True)
 
+def xy5181_to_latlon(x, y):
+    lon, lat = tr_5181_to_wgs84.transform(float(x), float(y))
+    return lat, lon
+#점포수, 폐업률, 매출, 역세권 정보 등을 담아서 지표를 만들어서 top5만 추천해줌
 @app.get("/recommend")
 def recommend(
     gu:str = Query(..., description="예: 마포구"),
@@ -330,6 +499,7 @@ def recommend_explain(
         "items" : rows,
         "explain" : explain
     }
+#특정 상권 + 업종의 상세 데이터를 조회 
 @app.get("/area_detail")
 
 def area_detail(area_cd: str, service_cd: str):
@@ -358,6 +528,7 @@ def gus(limit: int = 100):
     with engine.connect() as conn:
         rows = conn.execute(q, {"limit": limit}).scalars().all()
     return {"count": len(rows), "items": rows}
+
 @app.get("/services_search")
 def services_search(keyword: str, limit: int = 200):
     """
@@ -374,6 +545,7 @@ def services_search(keyword: str, limit: int = 200):
         rows = conn.execute(q, {"kw": f"%{keyword}%", "limit": limit}).mappings().all()
     return {"count": len(rows), "items": rows}
 
+#유동이눅가 많은 상권 순위
 @app.get("/top_flow")
 def top_flow(
     gu: Optional[str] = Query(None, description="예: 마포구 (없으면 서울 전체)"),
@@ -398,7 +570,7 @@ def top_flow(
     with engine.connect() as conn:
         rows = conn.execute(q, params).mappings().all()
     return {"gu": gu, "topk": topk, "items": rows}
-
+#폐업률이 낮은 거 
 @app.get("/lowest_close_rate")
 def lowest_close_rate(
     gu: Optional[str] = Query(None, description="예: 마포구 (없으면 서울 전체)"),
@@ -428,7 +600,7 @@ def lowest_close_rate(
     with engine.connect() as conn:
         rows = conn.execute(q, params).mappings().all()
     return {"gu": gu, "min_store": min_store, "topk": topk, "items": rows}
-
+#개업률이 높은 거 
 @app.get("/top_open_rate")
 def top_open_rate(
     gu: Optional[str] = Query(None),
@@ -464,7 +636,7 @@ def _minmax(x, lo, hi):
     if hi - lo == 0:
         return 0.0
     return float((x -lo) / (hi - lo))
-
+#유리한 업종 추천
 @app.get("/best_services")
 def best_services(
     gu: str = Query(..., description="예: 마포구"),
@@ -624,7 +796,7 @@ def top_flow(gu: Optional[str] = None, topk: int = Query(10, ge=1, le=50)):
     with engine.connect() as conn:
         rows = conn.execute(sql, {"gu" : gu, "topk" : topk}).mappings().all()
     return {"gu" : gu, "topk" : topk, "items" : rows}
-
+#가중 평균 폐업률, 점포수를 곱해서 가중치를 둠
 @app.get("/insight/lowest_close")
 def lowest_close(
     gu: Optional[str] = None,
@@ -654,7 +826,7 @@ def lowest_close(
     with engine.connect() as conn:
         rows = conn.execute(sql, {"gu" : gu, "topk" : topk}).mappings().all()
     return {"gu" : gu, "topk" : topk, "items" : rows}
-
+#실제 주변에 있는 가게들을 찾아줌
 @app.get("/poi/nearby")
 def poi_nearby(
     lat: float=Query(...),
@@ -694,7 +866,8 @@ def poi_nearby(
 
 def _kakao_rest_key():
     return (os.getenv("KAKAO_REST_KEY") or "").strip().strip('"').strip("'")
-
+#카카오맵 API를 직접 호출하여 특정 위도/경도 주변의 다양한 
+#편의시설 정보를 실시간으로 가져오는 함수
 @app.get("/poi/kakao_nearby")
 def kakao_nearby(
     lat: float = Query(...),
@@ -705,15 +878,17 @@ def kakao_nearby(
     key = _kakao_rest_key()
     if not key:
         raise HTTPException(status_code=500, detail="KAKAO_REST_KEY가 설정되지 않았습니다.")
-
+# 검색하고 싶은 업종 코드들입니다. (카카오맵 API 문서 기준)
+    # CE7: 카페, FD6: 음식점, CS2: 편의점, MT1: 대형마트, CT1: 문화시설, ...
     headers = {"Authorization": f"KakaoAK {key}"}
-    category_codes = ["CE7", "FD6", "CS2", "MT1", "CT1", "AT4"]  # 카페/음식/편의/마트/문화/관광
+    category_codes = ["CE7", "FD6", "CS2", "MT1", "CT1", "AT4", "AD5", "SW8", "MT1", "CT1", "AT4", "BK9", "HP8", "PM9"]  # 카페/음식/편의/마트/문화/관광
 
     results = []
     seen = set()
-    per_cat = max(5, min(15, limit // len(category_codes) + 2))
+    per_cat = max(3, min(10, limit // len(category_codes) + 2))
 
     for code in category_codes:
+        #카테고리로 장소 검색
         url = "https://dapi.kakao.com/v2/local/search/category.json"
         params = {
             "category_group_code": code,
@@ -731,7 +906,7 @@ def kakao_nearby(
             if not pid or pid in seen:
                 continue
             seen.add(pid)
-
+            #상호명, 카테고리 전체 이름, 도로명 주소 등등 넣어주기 
             results.append({
                 "id": pid,
                 "name": d.get("place_name"),

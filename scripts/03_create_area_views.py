@@ -1,3 +1,5 @@
+#상권 업종별로 쪼개진 데이터를 상권 단위로 다시 뭉치는 작업
+
 import os
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
@@ -7,7 +9,9 @@ DB_URL = os.getenv("DB_URL")
 if not DB_URL:
     raise RuntimeError("DB_URL이 .env에 없습니다.")
 engine = create_engine(DB_URL, future=True)
-
+#유동인구랑 접근성 데이터는 상권의 속성이라 업종별로 값이 똑같으니까 하나의 값만 가져오면 되고 
+#점포랑 매출 데이터는 업종벼롤 달라서 합쳤고 폐업률은 단순히 평균 내지 않고 가게수를 고려해서 계산함
+#즉 어떤 상권이 전체적으로 돈이 많이 들고 유동인구가 많은지 랭킹을 매길 수 있게 됨
 SQL = """
 DROP VIEW IF EXISTS area_latest;
 -- gold_latest(최신 분기, 상권+업종 행)를 "상권 단위"로 집계

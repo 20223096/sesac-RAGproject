@@ -65,6 +65,52 @@ def call_json(path, params=None):
     except Exception as e:
         st.error(f"API 호출 오류: {e}")
         return {}
+def fmt_int(x):
+    try:
+        if x is None: return "-"
+        if isinstance(x, str): x = x.replace(",", "").strip()
+        return f"{int(round(float(x))):,}"
+    except:
+        return str(x)
+def fmt_float(x, nd=2):
+    try:
+        if x is None: return "-"
+        if isinstance(x, str):x = x.replace(",", "").strip()
+        return round(float(x), nd)
+    except:
+        return str(x)
+def fmt_pct(x, nd=2):
+    v = fmt_float(x, nd)
+    return f"{v}%" if v != "-" else "-"
+
+def build_evidence_table(area_row: dict) -> pd.DataFrame:
+    """
+    /recommend items의 한 row(dict)를 받아서
+    '근거 지표' 테이블(DataFrame)로 변환
+    """
+    r = area_row
+
+    rows = [
+        ("총점", "total_score", fmt_float(r.get("total_score"), 4)),
+        ("점포 수", "store_cnt", fmt_int(r.get("store_cnt"))),
+        ("폐업률(%)", "close_rate", fmt_pct(r.get("close_rate"), 2)),
+        ("월평균 운영(지표)", "op_month_avg", fmt_float(r.get("op_month_avg"), 2)),
+        ("매출액", "sales_amt", fmt_int(r.get("sales_amt"))),
+
+        ("가까운 역", "nearest_station_nm", r.get("nearest_station_nm", "-")),
+        ("가까운 역 거리(m)", "nearest_station_dist_m", fmt_int(r.get("nearest_station_dist_m"))),
+        ("500m 내 역 개수", "stations_within_500m", fmt_int(r.get("stations_within_500m"))),
+        ("500m 내 버스정류장", "busstops_within_500m", fmt_int(r.get("busstops_within_500m"))),
+
+        ("역세권 평균지표(2025)", "near_station_total_avg_2025", fmt_float(r.get("near_station_total_avg_2025"), 3)),
+    ]
+    flow_candidates = ["flow_pop", "flow_total", "foot_traffic", "floating_pop", "pop_flow"]
+    for c in flow_candidates:
+        if c in r:
+            rows.append(("유동인구(추정)", c, fmt_int(r.get(c))))
+            break
+    df = pd.DataFrame(rows, columns=["지표", "컬럼", "값"])
+    return df
 def fetch_pois_kakao(lat: float, lon: float, radius_m: int = 700, limit: int = 35):
     # 백엔드에 새로 만든 /poi/kakao_nearby 호출
     return call_json("/poi/kakao_nearby", {"lat": lat, "lon": lon, "radius_m": radius_m, "limit": limit}).get("items", [])
@@ -163,7 +209,7 @@ def render_reco_map(items, height=820):
 # --------------------------------------------------------------------------
 # UI 구성
 # --------------------------------------------------------------------------
-st.title("OpenScope - 창업 입지 & AI 코치")
+st.title("창업 입지 & AI 코치")
 
 # 백엔드 연결 상태 체크
 if not get_gus():
@@ -197,7 +243,14 @@ if page == "🚀 빠른 탐색":
             if "items" in resp:
                 df = pd.DataFrame(resp["items"])
                 show_cols = ["service_nm","final_score","best_score","topn_avg_score","topn_avg_close"]
-                st.dataframe(df[show_cols], use_container_width=True)
+                col_map = {
+                    "service_nm" : "업종명",
+                    "final_score" : "종합 점수",
+                    "best_score" : "최고 점수",
+                    "topn_avg_score" : "상위 평균 점수",
+                    "topn_avg_close" : "평균 폐업률"
+                }
+                st.dataframe(df[show_cols].rename(columns=col_map), use_container_width=True)
 
                 pick = st.selectbox("업종 하나 골라서 상권 추천 보기", df["service_nm"].tolist(), key="pick_service")
                 service_cd = df.loc[df["service_nm"]==pick, "service_cd"].iloc[0]
@@ -213,9 +266,6 @@ if page == "🚀 빠른 탐색":
                     st.session_state["picked_pois"] = []
                 if st.session_state.get("show_map"):
                     rec_map = st.session_state.get("rec_map", {})
-                    st.write("DEBUG /recommend 응답 키:", list(rec_map.keys()) if isinstance(rec_map, dict) else type(rec_map))
-                    if isinstance(rec_map, dict) and "items" in rec_map and len(rec_map["items"]) > 0:
-                        st.write("DEBUG item[0] keys:", list(rec_map["items"][0].keys()))
 
     # 응답 이상 체크
                     if not isinstance(rec_map, dict) or "items" not in rec_map:
@@ -228,13 +278,37 @@ if page == "🚀 빠른 탐색":
                     st.markdown("### 선택한 추천지 상세")
                     pa = st.session_state.get("picked_area")
                     if pa:
-                        st.write(f"**{pa.get('area_nm','')}** / {pa.get('dong_nm','')}")
-                        st.write("total_score:", pa.get("total_score"))
+                        title = f"{pa.get('area_nm', '(구역명없음)')} · {pa.get('dong_nm', '')}"
+                        st.subheader(title)
+
+                        meta_cols = st.columns(3)
+                        with meta_cols[0]:
+                            st.write("구: ", pa.get("gu_nm", "-"))
+                            st.write("동: ", pa.get("dong_nm", "-"))
+                        with meta_cols[1]:
+                            st.write("업종:", pa.get("service_nm", "-"))
+                            st.write("업종코드: ", pa.get("service_cd", "-"))
+                        with meta_cols[2]:
+                            st.metric("total_score", fmt_float(pa.get("total_score"), 4))
+                        st.markdown("### 근거지표")
+                        evid = build_evidence_table(pa)
+                        st.dataframe(evid, use_container_width=True, hide_index=True)
+                        
 
                         st.markdown("### 주변 상호명(카카오 Places REST)")
                         pois = st.session_state.get("picked_pois", [])
                         if pois:
-                            st.dataframe(pd.DataFrame(pois)[["name","category","address","dist_m"]], use_container_width=True)
+                            poi_df = pd.DataFrame(pois)[["name","category","address","dist_m"]]
+                            poi_map = {
+                                "name": "상호명",
+                                "category": "분류",
+                                "address": "주소",
+                                "dist_m": "거리(m)"
+                            }
+                            st.dataframe(
+                                poi_df.rename(columns=poi_map), 
+                                use_container_width=True
+                            )
                         else:
                             st.info("아직 주변 상호를 불러오지 못했습니다. (KAKAO_REST_KEY / /poi/kakao_nearby 확인)")
                     else:
@@ -245,8 +319,9 @@ if page == "🚀 빠른 탐색":
 elif page == "📊 상세 리포트":
     colL, colR = st.columns([1,2], gap="large")
     with colL:
+        st.subheader("조건 설정")
         gu2 = st.selectbox("구", get_gus(), key="gu2")
-        keyword = st.text_input("업종 검색(예: 카페, 치킨)", key="keyword")
+        keyword = st.text_input("업종 검색(예: 커피, 치킨, 음식, 편의점, 약)", key="keyword")
 
         services = get_services()
         if keyword:
@@ -258,8 +333,10 @@ elif page == "📊 상세 리포트":
 
         service_cd = ""
         if service_list and service_nm != "검색 필요":
-            service_cd = [s["service_cd"] for s in services if s["service_nm"]==service_nm][0]
-
+            found = [s for s in services if s["service_nm"] == service_nm]
+            if found:
+                service_cd = found[0]["service_cd"]
+          
         topk2 = st.slider("추천 상권 개수", 3, 20, 5, key="topk2")
 
         if st.button("추천 상권 뽑기", type="primary", key="btn2"):
@@ -268,16 +345,47 @@ elif page == "📊 상세 리포트":
 
     with colR:
         rec = st.session_state.get("rec2")
-        if rec:
-            st.markdown(rec.get("explain", ""))
-            rdf = pd.DataFrame(rec.get("items", []))
-            rdf = to_wgs84(rdf)
-            if "lat" in rdf.columns:
-                st.map(rdf[["lat","lon"]])
-            st.dataframe(rdf, use_container_width=True)
+        if not rec:
+            st.info("왼쪽에서 구와 업종을 선택하고 버튼을 눌러주세요.")
         else:
-            st.info("업종을 선택하고 추천 버튼을 누르세요.")
+            st.markdown("### AI 상권 분석")
+            if "explain" in rec:
+                st.info(rec["explain"])
+            rdf = pd.DataFrame(rec.get("items", []))
 
+            if not rdf.empty:
+                if "lat" not in rdf.columns:
+                    rdf = to_wgs84(rdf)
+                st.markdown("### 추천 상권 지도")
+                map_items = rdf.to_dict("records")
+                render_reco_map(map_items, height=600)
+
+                st.markdown("### 상세데이터")
+                display_cols = [
+                    "area_nm", "dong_nm", "total_score",
+                    "store_cnt", "close_rate", "sales_amt",
+                    "nearest_station_nm", "nearest_station_dist_m"
+                ]
+                final_cols = [c for c in display_cols if c in rdf.columns]
+                # ✅ [수정] 상세 리포트 컬럼 한글화
+                report_col_map = {
+                    "area_nm": "상권명",
+                    "dong_nm": "행정동",
+                    "total_score": "종합 점수",
+                    "store_cnt": "점포 수",
+                    "close_rate": "폐업률",
+                    "sales_amt": "월 평균 매출",
+                    "nearest_station_nm": "인접 역",
+                    "nearest_station_dist_m": "역 거리(m)"
+                }
+
+                st.dataframe(
+                    rdf[final_cols].rename(columns=report_col_map), 
+                    use_container_width=True, 
+                    hide_index=True
+                )
+            else:
+                st.warning("해당 조건에 맞는 추천 상권 데이터가 없습니다.")
 # --------------------------------------------------------------------------
 # [페이지 3] 인사이트 (네 기존 tab3 내용을 그대로 넣어)
 # --------------------------------------------------------------------------

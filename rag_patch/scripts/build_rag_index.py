@@ -24,7 +24,9 @@ EMBED_MODEL = os.getenv(
     "RAG_EMBED_MODEL",
     "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
 )
+# EMBED_MODEL: 문자를 숫자로 변환해주는 '번역기' 모델을 지정합니다.
 
+# paraphrase-multilingual...: 한국어를 포함한 다국어 처리에 강한 모델입니다. 이 모델이 텍스트를 읽고 그 의미를 384개의 숫자로 된 좌표(Vector)로 바꿔줍니다.
 
 def _clean(text: str) -> str:
     text = text.replace("\u00a0", " ")

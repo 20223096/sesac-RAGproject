@@ -57,26 +57,28 @@ BUS_CITY_KEYWORD = "서울"
 # 상권좌표(영역-상권)의 좌표계: EPSG:5181 (미터 단위)
 # 지하철/버스/상가정보는 위경도 EPSG:4326 -> 5181로 변환해서 거리 계산
 WGS84_TO_5181 = Transformer.from_crs("EPSG:4326", "EPSG:5181", always_xy=True)
-
+# 좌표 변환기 정의 (위도/경도, GPS 쓰면 나오는 것) -> 중부원점, 미터 단위 좌표계
+#이유 : 500m 반경으로 계산하려면 위경도로는 계산이 어렵고 부정확해서 좌표로 변환함 
 # =========================
 # 유틸
 # =========================
 def read_csv_auto(path, encoding_candidates=("utf-8-sig","cp949","euc-kr","utf-8"), **kwargs):
-    last_err = None
-    for enc in encoding_candidates:
-        try:
+    last_err = None 
+    for enc in encoding_candidates: #candidates에 있는 인코딩 방식을 하나씩 꺼내서 담기
+        try: #즉 여러 인코딩 방식을 시도해보기
             return pd.read_csv(path, encoding=enc, **kwargs)
         except Exception as e:
             last_err = e
     raise last_err
 
-def to_str(df, cols):
+def to_str(df, cols): #상권코드나 행정동코드는 사실 식별자나 다름없기 때문에 string으로 바꿔줘야함
     for c in cols:
         if c in df.columns:
             df[c] = df[c].astype(str)
     return df
 
 def normalize_station_name(s: str) -> str:
+    
     if pd.isna(s):
         return ""
     s = str(s).strip()
@@ -87,13 +89,14 @@ def normalize_station_name(s: str) -> str:
     # 공백 제거
     s = s.replace(" ", "")
     return s
+#서로 다른 데이터셋을 합칠 때 역 이름이 달라도 합쳐질 수 있게 하기
 
-def normalize_dong_name(s: str) -> str:
+def normalize_dong_name(s: str) -> str: #동 이름도 통일하기
     if pd.isna(s):
         return ""
     return str(s).strip().replace(" ", "")
 
-def pick_latest4_from_quarters(quarters):
+def pick_latest4_from_quarters(quarters): #데이터가 10년치가 있어도 분석에는 보통 최신 1년 데이터가 가장 중요하므로 나머지 걸러내기
     qs = sorted(set([str(q) for q in quarters if pd.notna(q)]))
     return qs[-4:] if len(qs) >= 4 else qs
 
@@ -104,19 +107,21 @@ def ensure_kdtree():
 # =========================
 # 1) DB 스키마 생성
 # =========================
+#vector라는 확장 기능 설치, 상권 정보, 분기별 점포 현황(경쟁강도와 생존율), 분기별 추정 매출, 상권 변화 지표, 행정동 생활인구 , 접근성 여부, 혼자 사는 사람이 많은 동네인지
+# 상권별 접근성 피처- 파생 테이블, 개별 가게들의 점 위치 데이터
 DDL = """
 CREATE EXTENSION IF NOT EXISTS vector;
 
 DROP TABLE IF EXISTS commercial_area CASCADE;
 CREATE TABLE commercial_area (
-  area_cd        text PRIMARY KEY,
-  area_nm        text,
-  area_type_cd   text,
-  area_type_nm   text,
-  gu_cd          text,
-  gu_nm          text,
-  dong_cd        text,
-  dong_nm        text,
+  area_cd        text PRIMARY KEY, -- 상권코드
+  area_nm        text, -- 상권 이름
+  area_type_cd   text, -- 상권 구분 코드
+  area_type_nm   text, -- 상권 구분 이름
+  gu_cd          text, -- 자치구 코드
+  gu_nm          text, -- 자치구 이름
+  dong_cd        text, -- 행정동코드
+  dong_nm        text, -- 행정동 이름
   x              double precision,
   y              double precision,
   area_m2        double precision
@@ -124,17 +129,17 @@ CREATE TABLE commercial_area (
 
 DROP TABLE IF EXISTS store_quarterly CASCADE;
 CREATE TABLE store_quarterly (
-  quarter        text,
-  area_cd        text,
-  service_cd     text,
-  service_nm     text,
-  store_cnt      integer,
-  similar_cnt    integer,
-  open_rate      double precision,
-  open_cnt       integer,
-  close_rate     double precision,
-  close_cnt      integer,
-  franchise_cnt  integer,
+  quarter        text, -- 분기
+  area_cd        text, -- 상권 코드
+  service_cd     text, -- 업종 코드
+  service_nm     text, -- 업종 이름
+  store_cnt      integer, -- 전체 점포 수
+  similar_cnt    integer, -- 유사 업종 점포 수
+  open_rate      double precision, -- 개업률
+  open_cnt       integer, -- 개업 점포 수
+  close_rate     double precision, -- 폐업률
+  close_cnt      integer, -- 폐업 점포 수 
+  franchise_cnt  integer, -- 프랜차이즈 점포 수 
   PRIMARY KEY (quarter, area_cd, service_cd)
 );
 
@@ -144,18 +149,18 @@ CREATE TABLE sales_quarterly (
   area_cd        text,
   service_cd     text,
   service_nm     text,
-  sales_amt      double precision,
-  sales_cnt      double precision,
-  wkday_amt      double precision,
-  wkend_amt      double precision,
-  t_00_06_amt    double precision,
+  sales_amt      double precision, -- 분기 총 매출금액
+  sales_cnt      double precision, -- 분기 총 결제 건수
+  wkday_amt      double precision, -- 주중 매출 금액
+  wkend_amt      double precision, -- 주말 매출 금액
+  t_00_06_amt    double precision, -- 시간대별 매출
   t_06_11_amt    double precision,
   t_11_14_amt    double precision,
   t_14_17_amt    double precision,
   t_17_21_amt    double precision,
   t_21_24_amt    double precision,
-  male_amt       double precision,
-  female_amt     double precision,
+  male_amt       double precision, -- 남성 매출
+  female_amt     double precision, -- 여성 매출
   PRIMARY KEY (quarter, area_cd, service_cd)
 );
 
@@ -163,10 +168,10 @@ DROP TABLE IF EXISTS change_index_quarterly CASCADE;
 CREATE TABLE change_index_quarterly (
   quarter        text,
   area_cd        text,
-  change_idx     text,
-  change_idx_nm  text,
-  op_month_avg   double precision,
-  close_month_avg double precision,
+  change_idx     text, -- 변화 지표 코드
+  change_idx_nm  text, -- 변화 지표 이름
+  op_month_avg   double precision, -- 평균 영업 기간
+  close_month_avg double precision, -- 폐업 전 평균 영업 기간
   PRIMARY KEY (quarter, area_cd)
 );
 
@@ -176,7 +181,7 @@ CREATE TABLE pop_snapshot_dong (
   ymd           text,
   hour          text,
   dong_cd       text,
-  total_pop     double precision,
+  total_pop     double precision, -- 총 생활인구 수 
   PRIMARY KEY (ymd, dong_cd, hour)
 );
 
@@ -186,10 +191,10 @@ CREATE TABLE flow_dong_quarterly (
   quarter       text,
   dong_cd       text,
   dong_nm       text,
-  total_flow    double precision,
-  male_flow     double precision,
-  female_flow   double precision,
-  t_00_06_flow  double precision,
+  total_flow    double precision, -- 총 유동인구
+  male_flow     double precision, -- 남성 유동인구
+  female_flow   double precision, -- 여성 유동인구
+  t_00_06_flow  double precision, -- 시간대별 유동인구
   t_06_11_flow  double precision,
   t_11_14_flow  double precision,
   t_14_17_flow  double precision,
@@ -202,11 +207,11 @@ CREATE TABLE flow_dong_quarterly (
 DROP TABLE IF EXISTS subway_station CASCADE;
 CREATE TABLE subway_station (
   line          text,
-  station_nm    text,
-  station_nm_n  text,
-  lat           double precision,
+  station_nm    text, -- 역이름
+  station_nm_n  text, -- 정규화된 역 이름
+  lat           double precision, -- 위도 경도
   lon           double precision,
-  x5181         double precision,
+  x5181         double precision, -- 미터 좌표
   y5181         double precision,
   PRIMARY KEY (line, station_nm_n)
 );
@@ -218,8 +223,8 @@ CREATE TABLE subway_ridership_month (
   line          text,
   station_nm    text,
   station_nm_n  text,
-  ride          double precision,
-  alight        double precision,
+  ride          double precision, -- 승차 인원
+  alight        double precision, -- 하차 인원 
   total         double precision,
   PRIMARY KEY (yyyymm, line, station_nm_n)
 );
@@ -228,7 +233,7 @@ CREATE TABLE subway_ridership_month (
 DROP TABLE IF EXISTS bus_stop_seoul CASCADE;
 CREATE TABLE bus_stop_seoul (
   stop_id       text PRIMARY KEY,
-  stop_nm       text,
+  stop_nm       text, -- 정류장 이름 
   lat           double precision,
   lon           double precision,
   x5181         double precision,
@@ -242,40 +247,41 @@ CREATE TABLE households_dong (
   gu_nm         text,
   dong_nm       text,
   dong_nm_n     text,
-  total_hh      double precision,
-  one_hh        double precision,
-  one_ratio     double precision
+  total_hh      double precision, -- 전체 세대 수
+  one_hh        double precision, -- 1인 세대수
+  one_ratio     double precision -- 1인 세대 비율
 );
 
 -- 상권별 접근성/역세권 피처(파생)
 DROP TABLE IF EXISTS area_accessibility CASCADE;
 CREATE TABLE area_accessibility (
-  area_cd                 text PRIMARY KEY,
-  nearest_line            text,
-  nearest_station_nm      text,
-  nearest_station_dist_m  double precision,
-  stations_within_500m    integer,
-  busstops_within_500m    integer,
-  near_station_total_avg_2025 double precision
+  area_cd                 text PRIMARY KEY, -- 상권 코드
+  nearest_line            text, -- 가장 가까운 지하철 호선
+  nearest_station_nm      text, -- 가장 가까운 역 이름
+  nearest_station_dist_m  double precision, -- 가장 가까운 역까지의 거리
+  stations_within_500m    integer, -- 반경 500m 내 지하철역 개수
+  busstops_within_500m    integer, -- 반경 500m 내 버스정류장 개수
+  near_station_total_avg_2025 double precision -- 근처 역의 2025년 평균 이용객 수
 );
 
 -- (옵션) 실제 상가 POI
 DROP TABLE IF EXISTS store_poi_seoul CASCADE;
 CREATE TABLE store_poi_seoul (
   store_id     text PRIMARY KEY,
-  store_nm     text,
+  store_nm     text, -- 상호명
   cat_l_nm     text,
   cat_m_nm     text,
   lon          double precision,
   lat          double precision,
   x5181        double precision,
-  y5181        double precision
+  y5181        double precision -- 좌표
 );
 """
 
 # =========================
 # 2) 로딩 함수들
 # =========================
+#상권 기준 정보 로딩
 def load_commercial_area(engine):
     df = read_csv_auto(PATH_AREA)
     df.columns = df.columns.str.strip()
@@ -299,7 +305,7 @@ def load_commercial_area(engine):
 
     out.to_sql("commercial_area", engine, if_exists="append", index=False, method="multi", chunksize=20000)
     print("[OK] commercial_area:", len(out))
-
+#점포 데이터 로딩
 def load_store_quarterly(engine, quarters_keep=None):
     dfs = []
     for p in STORE_FILES:
@@ -332,7 +338,7 @@ def load_store_quarterly(engine, quarters_keep=None):
 
     out.to_sql("store_quarterly", engine, if_exists="append", index=False, method="multi", chunksize=20000)
     print("[OK] store_quarterly:", len(out))
-
+# 매출 데이터 로딩, 매출 금액 컬럼들 처리
 def load_sales_quarterly(engine, quarters_keep=None):
     dfs = []
     for p in SALES_FILES:
@@ -372,7 +378,7 @@ def load_sales_quarterly(engine, quarters_keep=None):
 
     out.to_sql("sales_quarterly", engine, if_exists="append", index=False, method="multi", chunksize=20000)
     print("[OK] sales_quarterly:", len(out))
-
+#상권 변화 지표 로딩
 def load_change_index(engine, quarters_keep=None):
     df = read_csv_auto(PATH_CHANGE)
     df.columns = df.columns.str.strip()
@@ -392,7 +398,7 @@ def load_change_index(engine, quarters_keep=None):
 
     out.to_sql("change_index_quarterly", engine, if_exists="append", index=False, method="multi", chunksize=20000)
     print("[OK] change_index_quarterly:", len(out))
-
+#생활인구 로딩 
 def load_pop_snapshot_dong(engine):
     
     files = sorted(glob.glob(PATH_LOCAL_PEOPLE_GLOB))
@@ -448,6 +454,7 @@ def load_pop_snapshot_dong(engine):
                index=False, method="multi", chunksize=50000)
     
     print("[OK] pop_snapshot_dong:", len(out), "files:", len(files))
+#유동인구 로딩
 def load_flow_dong_quarterly(engine, quarters_keep=None):
     df = read_csv_auto(PATH_FLOW_DONG)
     df.columns = df.columns.str.strip()
@@ -473,7 +480,7 @@ def load_flow_dong_quarterly(engine, quarters_keep=None):
 
     out.to_sql("flow_dong_quarterly", engine, if_exists="append", index=False, method="multi", chunksize=20000)
     print("[OK] flow_dong_quarterly:", len(out))
-
+# 지하철역 로딩 
 def load_subway_station(engine):
     df = read_csv_auto(PATH_SUBWAY_STATIONS)
     df.columns = df.columns.str.strip()
@@ -510,7 +517,7 @@ def read_csv_with_fallback(path, encodings=("utf-8-sig", "cp949", "euc-kr", "utf
             last_err = e
     raise last_err
 
-
+#지하철 이용개수는 역의 활화
 def load_card_subway_month(engine):
     files = sorted(glob.glob(PATH_CARD_SUBWAY_GLOB))
     if not files:
@@ -579,7 +586,7 @@ def load_card_subway_month(engine):
     out.to_sql("subway_ridership_month", engine, if_exists="append", index=False, method="multi", chunksize=20000)
     print("[OK] subway_ridership_month:", len(out), "months:", out["yyyymm"].nunique())
 
-
+#버스
 def load_bus_stop_seoul(engine):
     # 전국 파일이 커서 chunk로 서울만 필터
     chunks = []
@@ -612,7 +619,7 @@ def load_bus_stop_seoul(engine):
 
     out.to_sql("bus_stop_seoul", engine, if_exists="append", index=False, method="multi", chunksize=20000)
     print("[OK] bus_stop_seoul:", len(out))
-
+#1인 가구
 def load_households(engine):
     # 2줄 헤더(분기 라벨 + 항목 라벨) -> MultiIndex로 읽고 flatten
     df = pd.read_csv(PATH_HOUSEHOLDS, encoding="utf-8-sig", header=[0,1])
@@ -680,6 +687,7 @@ def load_store_poi(engine):
 # =========================
 # 3) 파생 피처: 상권 ↔ (지하철/버스) 접근성
 # =========================
+#가까운 역, 반경 500m내 역이랑 버스정류장 개수, 버스정류장이랑 역의 활성도
 def build_area_accessibility(engine):
     ensure_kdtree()
 
@@ -874,3 +882,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+#RAW CSV 파일들이 깔끔하게 정제된 상태로 DB에 적재

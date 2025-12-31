@@ -28,6 +28,10 @@ class RagIndex:
             embedding_function=self.emb_fn,
             metadata={"hnsw:space": "cosine"},
         )
+        count = self.collection.count()
+        print(f"[RAG Init] ✅ Total Documents Loaded: {count}")
+        if count == 0:
+            print("⚠️ [경고] 데이터가 0개입니다! build_rag_index.py가 올바른 위치에 데이터를 생성했는지 확인하세요.")
 
     def search(self, query: str, k: int = 6) -> Tuple[str, List[Dict[str, Any]]]:
         """Return (context_text, refs). refs include source/page/id."""
